@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	"github.com/google/uuid"
 )
@@ -824,6 +825,48 @@ func (ac *AccountClient) deleteConversationAsync(cid string) {
 	})
 }
 
+// mediaHopCookiePolicy scopes account cookies to each hop's host so
+// gemini.google.com-only cookies (OSID, __Secure-OSID) are never leaked to
+// redirectors like work.fife.usercontent.google.com and .google.com session
+// cookies are not sent to non-google.com CDN hosts (e.g. lh3.googleusercontent.com).
+func mediaHopCookiePolicy(cookieHeader, rawURL string) (sendCookie string, isGoogleHost bool, allowOSID bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false, false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return "", false, false
+	}
+	if host == "gemini.google.com" {
+		return cookieHeader, true, true
+	}
+	if host == "google.com" || strings.HasSuffix(host, ".google.com") {
+		return cookies.WithoutNames(cookieHeader, "OSID", "__Secure-OSID"), true, false
+	}
+	return "", false, false
+}
+
+func filterOutOSIDSetCookies(setCookies []string) []string {
+	if len(setCookies) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(setCookies))
+	for _, raw := range setCookies {
+		head, _, _ := strings.Cut(raw, ";")
+		name, _, ok := strings.Cut(head, "=")
+		if !ok {
+			continue
+		}
+		n := strings.TrimSpace(name)
+		if n == "OSID" || n == "__Secure-OSID" {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
 // DownloadMedia downloads a generated image or video URL using the account's
 // authenticated session cookies, falling back to fallbackURL if provided.
 func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL string) ([]byte, string, error) {
@@ -831,9 +874,6 @@ func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL 
 	if err != nil {
 		return nil, "", err
 	}
-	ac.mu.RLock()
-	cookie := ac.cookieHeader
-	ac.mu.RUnlock()
 
 	candidates := []string{rawURL}
 	if fallbackURL != "" && fallbackURL != rawURL {
@@ -847,23 +887,34 @@ func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL 
 		curURL := startURL
 		for hop := 0; hop < 10; hop++ {
 			ac.mu.RLock()
-			cookie = ac.cookieHeader
+			cookie := ac.cookieHeader
 			ac.mu.RUnlock()
 
+			hopCookie, isGoogleHost, allowOSID := mediaHopCookiePolicy(cookie, curURL)
+			hdrs := map[string]string{
+				"referer": Origin + "/",
+			}
+			if hopCookie != "" {
+				hdrs["cookie"] = hopCookie
+			}
+
 			res, doErr := sess.Client.Do(ctx, transport.RequestOptions{
-				Method: "GET",
-				URL:    curURL,
-				Kind:   transport.ReqKindNavigate,
-				Headers: map[string]string{
-					"cookie":  cookie,
-					"referer": Origin + "/",
-				},
+				Method:  "GET",
+				URL:     curURL,
+				Kind:    transport.ReqKindNavigate,
+				Headers: hdrs,
 				Timeout: 60 * time.Second,
 			})
 			if doErr != nil {
 				break
 			}
-			ac.absorbAndPersistCookies(res.SetCookies)
+			if isGoogleHost {
+				if allowOSID {
+					ac.absorbAndPersistCookies(res.SetCookies)
+				} else {
+					ac.absorbAndPersistCookies(filterOutOSIDSetCookies(res.SetCookies))
+				}
+			}
 			lastStatus = res.Status
 			if res.Status == 301 || res.Status == 302 || res.Status == 303 || res.Status == 307 || res.Status == 308 {
 				loc := strings.TrimSpace(res.Headers["location"])

@@ -101,6 +101,33 @@ func Subset(header string, names []string) string {
 	return strings.Join(parts, "; ")
 }
 
+// WithoutNames returns a Cookie header with the specified cookie names removed.
+func WithoutNames(header string, omit ...string) string {
+	if len(omit) == 0 || strings.TrimSpace(header) == "" {
+		return header
+	}
+	omitSet := make(map[string]bool, len(omit))
+	for _, n := range omit {
+		omitSet[n] = true
+	}
+	var parts []string
+	for _, part := range strings.Split(header, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, _, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		if omitSet[strings.TrimSpace(k)] {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "; ")
+}
+
 // AbsorbSetCookie merges Set-Cookie response headers into an existing Cookie
 // header. Cookies in EssentialNames with deletion markers (empty value, "deleted",
 // Max-Age<=0, or past Expires) are removed from the jar.

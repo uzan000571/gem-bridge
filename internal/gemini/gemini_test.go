@@ -613,3 +613,82 @@ func TestExtractStreamEnvelopesSingleArrayNoNewlines(t *testing.T) {
 		t.Fatalf("expected ['di',...] to mark StreamEnd=true, got %+v err=%v", pEnd, err)
 	}
 }
+
+type mockMediaDoer struct {
+	fn func(req *fhttp.Request) (*fhttp.Response, error)
+}
+
+func (m *mockMediaDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
+	return m.fn(req)
+}
+
+func (m *mockMediaDoer) CloseIdleConnections() {}
+
+func TestDownloadMedia_ScopesOSIDToGeminiHost(t *testing.T) {
+	fullCookie := "SID=s1; __Secure-1PSID=p1; __Secure-1PSIDTS=ts1; OSID=gemini_osid; __Secure-OSID=gemini_sec_osid"
+	var seenHops []string
+
+	doer := &mockMediaDoer{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			host := req.URL.Hostname()
+			cookieHdr := strings.Join(req.Header["cookie"], "; ")
+			seenHops = append(seenHops, host)
+
+			switch {
+			case host == "lh3.googleusercontent.com" && strings.HasPrefix(req.URL.Path, "/gg-dl/"):
+				if cookieHdr != "" {
+					t.Errorf("expected no .google.com cookies on %s, got %q", host, cookieHdr)
+				}
+				h := make(fhttp.Header)
+				h.Set("Location", "https://work.fife.usercontent.google.com/rd-gg-dl/token1=s0-d")
+				return &fhttp.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
+
+			case host == "work.fife.usercontent.google.com":
+				if strings.Contains(cookieHdr, "OSID=") || strings.Contains(cookieHdr, "__Secure-OSID=") {
+					t.Errorf("expected OSID/__Secure-OSID omitted on %s, got %q", host, cookieHdr)
+				}
+				if !strings.Contains(cookieHdr, "__Secure-1PSID=p1") {
+					t.Errorf("expected .google.com session cookies on %s, got %q", host, cookieHdr)
+				}
+				h := make(fhttp.Header)
+				h.Set("Location", "https://lh3.googleusercontent.com/rd-gg-dl/token2=s0-d")
+				// Ensure non-gemini OSID Set-Cookie does not clobber gemini.google.com OSID.
+				h.Add("Set-Cookie", "OSID=wrong_osid; Path=/; HttpOnly")
+				h.Add("Set-Cookie", "SIDCC=new_sidcc; Domain=.google.com; Path=/")
+				return &fhttp.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
+
+			case host == "lh3.googleusercontent.com" && strings.HasPrefix(req.URL.Path, "/rd-gg-dl/"):
+				if cookieHdr != "" {
+					t.Errorf("expected no .google.com cookies on %s, got %q", host, cookieHdr)
+				}
+				h := make(fhttp.Header)
+				h.Set("Content-Type", "image/jpeg")
+				return &fhttp.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("JPEGDATA"))}, nil
+			}
+			return &fhttp.Response{StatusCode: 404, Header: make(fhttp.Header), Body: io.NopCloser(strings.NewReader("not found"))}, nil
+		},
+	}
+
+	pool := transport.NewPool(transport.PoolOptions{
+		ClientConfig: transport.ClientConfig{CustomDoer: doer},
+	})
+	ac := NewAccountClient("acct1", fullCookie, "", pool, nil)
+
+	data, ct, err := ac.DownloadMedia(context.Background(), "https://lh3.googleusercontent.com/gg-dl/img1=s0-d", "")
+	if err != nil {
+		t.Fatalf("DownloadMedia failed: %v", err)
+	}
+	if string(data) != "JPEGDATA" || ct != "image/jpeg" {
+		t.Fatalf("unexpected download result: data=%q ct=%q", string(data), ct)
+	}
+	if len(seenHops) != 3 {
+		t.Fatalf("expected 3 redirect hops, got %v", seenHops)
+	}
+	parsed := cookies.ParseHeader(ac.CookieHeader())
+	if parsed["OSID"] != "gemini_osid" {
+		t.Fatalf("expected gemini OSID preserved, got %q", parsed["OSID"])
+	}
+	if parsed["SIDCC"] != "new_sidcc" {
+		t.Fatalf("expected .google.com SIDCC absorbed, got %q", parsed["SIDCC"])
+	}
+}

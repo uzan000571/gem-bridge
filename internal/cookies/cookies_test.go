@@ -587,3 +587,12 @@ func TestSelectBestDomainCookies_OSID(t *testing.T) {
 		t.Fatalf("header should not contain non-essential cookie, got: %s", hdr)
 	}
 }
+
+func TestWithoutNames(t *testing.T) {
+	hdr := "SID=s1; __Secure-1PSID=p1; OSID=o1; __Secure-OSID=o2; SIDCC=c1"
+	got := WithoutNames(hdr, "OSID", "__Secure-OSID")
+	want := "SID=s1; __Secure-1PSID=p1; SIDCC=c1"
+	if got != want {
+		t.Fatalf("WithoutNames = %q, want %q", got, want)
+	}
+}
